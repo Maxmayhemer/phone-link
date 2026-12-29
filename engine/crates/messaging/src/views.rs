@@ -444,8 +444,9 @@ fn thread_rows(c: &Connection, thread_id: i64) -> rusqlite::Result<ThreadRows> {
     }
 
     let mut sends = Vec::new();
+    let after = store::deleted_cutoff(c, thread_id)?;
     for s in store::listed_sends(c)? {
-        if store::shown_thread(c, s.thread_id, s.origin)? == Some(thread_id) {
+        if s.created_ms > after && store::shown_thread(c, s.thread_id, s.origin)? == Some(thread_id) {
             sends.push(s);
         }
     }

@@ -20,6 +20,26 @@ Rectangle {
     property int deleteThreadId: -1
     property bool selecting: false
     property var selectedThreadIds: []
+    property string selectionPhoneId: ""
+    property string deletePhoneId: ""
+    readonly property string currentPhoneId: {
+        let phones = []
+        try {
+            phones = JSON.parse(EngineBridge.phonesJson || "[]")
+        } catch (e) {
+            return ""
+        }
+        const current = phones.find(p => p.selected === true || p.inUse === true)
+        return current ? String(current.id) : ""
+    }
+
+    onCurrentPhoneIdChanged: {
+        cancelSelection()
+        deleteThreadId = -1
+        deletePhoneId = ""
+        deleteConfirmation.close()
+        deleteSelectedConfirmation.close()
+    }
 
     function reload() {
         list = JSON.parse(EngineBridge.query("messages.list", ""))
@@ -64,12 +84,14 @@ Rectangle {
             cancelSelection()
         } else {
             selecting = true
+            selectionPhoneId = currentPhoneId
             selectedThreadIds = []
         }
     }
 
     function cancelSelection() {
         selecting = false
+        selectionPhoneId = ""
         selectedThreadIds = []
     }
 
@@ -425,6 +447,7 @@ Rectangle {
                                     text: L10n.t("Delete Conversation...")
                                     onTriggered: {
                                         column.deleteThreadId = entry.modelData.threadId
+                                        column.deletePhoneId = column.currentPhoneId
                                         deleteConfirmation.open()
                                     }
                                 }
@@ -517,9 +540,10 @@ Rectangle {
         acceptText: L10n.t("Delete")
         destructive: true
         onAccepted: {
-            if (column.deleteThreadId >= 0)
+            if (column.deleteThreadId >= 0 && column.deletePhoneId === column.currentPhoneId)
                 EngineBridge.perform("messages.deleteConversation", String(column.deleteThreadId))
             column.deleteThreadId = -1
+            column.deletePhoneId = ""
         }
     }
 
@@ -532,8 +556,9 @@ Rectangle {
         destructive: true
         onAccepted: {
             const ids = column.selectedThreadIds.slice()
+            const phoneId = column.selectionPhoneId
             column.cancelSelection()
-            if (ids.length > 0)
+            if (ids.length > 0 && phoneId === column.currentPhoneId)
                 EngineBridge.perform("messages.deleteConversations", JSON.stringify(ids))
         }
     }
