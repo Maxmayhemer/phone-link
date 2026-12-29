@@ -630,17 +630,28 @@ impl Messaging {
 
     /// Deletes a conversation from this computer only. The phone keeps its copy.
     pub fn delete_conversation(&self, thread_id: i64) -> Result<(), MessagingError> {
+        self.delete_conversations(&[thread_id])
+    }
+
+    /// Deletes several conversations from this computer only. The phone keeps its copies.
+    pub fn delete_conversations(&self, thread_ids: &[i64]) -> Result<(), MessagingError> {
+        if thread_ids.is_empty() {
+            return Ok(());
+        }
         let (_, phone, _) = self.inner.selected()?;
         let now_ms = self.inner.now_ms();
 
         self.inner.db(&phone)?.transaction(|tx| {
-            let mut a = store::conversation_attr(tx, thread_id)?;
-            a.hidden = false;
-            store::set_conversation_attr(tx, thread_id, a)?;
-            store::delete_conversation(tx, thread_id, now_ms)
+            for &thread_id in thread_ids {
+                let mut a = store::conversation_attr(tx, thread_id)?;
+                a.hidden = false;
+                store::set_conversation_attr(tx, thread_id, a)?;
+                store::delete_conversation(tx, thread_id, now_ms)?;
+            }
+            Ok::<(), StoreError>(())
         })?;
 
-        self.inner.emit(MessagingEvent::ContentChanged { phone, threads: vec![thread_id] });
+        self.inner.emit(MessagingEvent::ContentChanged { phone, threads: thread_ids.to_vec() });
         Ok(())
     }
 

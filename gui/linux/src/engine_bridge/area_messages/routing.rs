@@ -186,6 +186,10 @@ impl EngineBridge {
                 Ok(thread_id) => self.delete_conversation(engine, thread_id),
                 Err(e) => warn!(%arg, error = %e, "messages.deleteConversation takes a thread id"),
             },
+            "messages.deleteConversations" => match serde_json::from_str::<Vec<i64>>(arg) {
+                Ok(thread_ids) => self.delete_conversations(engine, thread_ids),
+                Err(e) => warn!(%arg, error = %e, "messages.deleteConversations takes a JSON array of thread ids"),
+            },
             "messages.selectSim" => match arg.parse::<i64>() {
                 Ok(id) => self.select_subscription(engine, id),
                 Err(e) => warn!(%arg, error = %e, "messages.selectSim takes a subscription id"),
