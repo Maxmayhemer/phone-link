@@ -368,7 +368,10 @@ fn conversation_rows(c: &Connection, phone_country: Option<&str>) -> rusqlite::R
 
     let mut out = Vec::new();
     for t in threads {
-        out.push(conversation_row(c, t, &subscriptions, phone_country)?);
+        let row = conversation_row(c, t, &subscriptions, phone_country)?;
+        if !store::deleted_at_message(c, t, row.counts.latest_ms)? {
+            out.push(row);
+        }
     }
     Ok(out)
 }

@@ -621,6 +621,29 @@ impl Messaging {
         Ok(())
     }
 
+    /// Asks the phone for a fresh messaging sync now (the user's Refresh action).
+    pub fn refresh_now(&self) -> Result<(), MessagingError> {
+        let (_, _, _) = self.inner.selected()?;
+        self.inner.spawn_sync_request(true, "UserRefresh");
+        Ok(())
+    }
+
+    /// Deletes a conversation from this computer only. The phone keeps its copy.
+    pub fn delete_conversation(&self, thread_id: i64) -> Result<(), MessagingError> {
+        let (_, phone, _) = self.inner.selected()?;
+        let now_ms = self.inner.now_ms();
+
+        self.inner.db(&phone)?.transaction(|tx| {
+            let mut a = store::conversation_attr(tx, thread_id)?;
+            a.hidden = false;
+            store::set_conversation_attr(tx, thread_id, a)?;
+            store::delete_conversation(tx, thread_id, now_ms)
+        })?;
+
+        self.inner.emit(MessagingEvent::ContentChanged { phone, threads: vec![thread_id] });
+        Ok(())
+    }
+
     /// The user's SIM choice for a conversation (`None`: none), composition rule 4.
     pub fn select_subscription(&self, thread_id: i64, subscription_id: Option<i64>) -> Result<(), MessagingError> {
         let (_, phone, _) = self.inner.selected()?;

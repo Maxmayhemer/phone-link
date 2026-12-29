@@ -17,6 +17,7 @@ Rectangle {
     // Hide and Show Conversation, undone with Ctrl+Z and done again with Ctrl+Shift+Z.
     property var undoStack: []
     property var redoStack: []
+    property int deleteThreadId: -1
 
     function reload() {
         list = JSON.parse(EngineBridge.query("messages.list", ""))
@@ -319,6 +320,16 @@ Rectangle {
                                     text: entry.modelData.hidden ? L10n.t("Show Conversation") : L10n.t("Hide Conversation")
                                     onTriggered: column.setHidden(entry.modelData.threadId, !entry.modelData.hidden)
                                 }
+
+                                MenuSeparator {}
+
+                                MenuItem {
+                                    text: L10n.t("Delete Conversation...")
+                                    onTriggered: {
+                                        column.deleteThreadId = entry.modelData.threadId
+                                        deleteConfirmation.open()
+                                    }
+                                }
                             }
                         }
                     }
@@ -399,5 +410,18 @@ Rectangle {
         acceptText: L10n.t("Delete")
         destructive: true
         onAccepted: EngineBridge.perform("messages.discardNewMessage", "")
+    }
+
+    MessageDialog {
+        id: deleteConfirmation
+        heading: L10n.t("Delete Conversation?")
+        message: L10n.t("This deletes the conversation from Phone Link on this computer. Messages stay on your phone.")
+        acceptText: L10n.t("Delete")
+        destructive: true
+        onAccepted: {
+            if (column.deleteThreadId >= 0)
+                EngineBridge.perform("messages.deleteConversation", String(column.deleteThreadId))
+            column.deleteThreadId = -1
+        }
     }
 }

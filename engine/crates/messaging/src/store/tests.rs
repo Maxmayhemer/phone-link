@@ -4,7 +4,9 @@ use crate::parse::{ConversationRow, MmsPartRow};
 fn db() -> Connection {
     let mut c = Connection::open_in_memory().unwrap();
     let tx = c.transaction().unwrap();
-    tx.execute_batch(MIGRATIONS[0]).unwrap();
+    for migration in MIGRATIONS {
+        tx.execute_batch(migration).unwrap();
+    }
     tx.commit().unwrap();
     ensure_phone_state(&c).unwrap();
     c
@@ -12,6 +14,17 @@ fn db() -> Connection {
 
 fn conv(thread_id: i64, checksum: i64) -> ConversationRow {
     ConversationRow { thread_id, checksum, recipients: vec!["+1".into()], has_rcs: false }
+}
+
+#[test]
+fn delete_conversation_removes_rows_and_hides_old_messages_only() {
+    let c = db();
+    upsert_conversation(&c, &conv(1, 10)).unwrap();
+    delete_conversation(&c, 1, 1_000).unwrap();
+    assert!(conversation(&c, 1).unwrap().is_none());
+    assert_eq!(deleted_at(&c, 1).unwrap(), Some(1_000));
+    assert!(deleted_at_message(&c, 1, 1_000).unwrap());
+    assert!(!deleted_at_message(&c, 1, 1_001).unwrap());
 }
 
 #[test]
