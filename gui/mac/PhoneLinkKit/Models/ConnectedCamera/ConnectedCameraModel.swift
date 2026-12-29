@@ -33,7 +33,9 @@ public final class ConnectedCameraModel {
         self.activator = activator
         self.camera = camera
 
-        camera.onClientsChanged = { [api] deviceId, streaming in
+        // The API owns the engine, which in turn holds the camera adapter.
+        camera.onClientsChanged = { [weak api] deviceId, streaming in
+            guard let api else { return }
             do {
                 try api.clientChanged(deviceId: deviceId, started: streaming)
             } catch let error as FeatureApiError where error == .NotStarted || error == .NoPhone {

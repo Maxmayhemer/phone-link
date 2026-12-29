@@ -16,11 +16,10 @@ final class CameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         rawValue: PhoneCameraShared.propertyName(PhoneCameraShared.clientsSelector)
     )
     // State below is used on `queue` only.
-    private var clients = 0
+    private let requests = CameraFrameRequests<CMIOExtensionClient>()
     private var timer: DispatchSourceTimer?
     private var latest: CVPixelBuffer?
     private let black: CVPixelBuffer
-    private var sinkClient: CMIOExtensionClient?
     /// A frame was not sent (logged once per camera, since every frame would repeat it).
     private var sendFailureLogged = false
 
@@ -68,7 +67,7 @@ final class CameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
             result.model = "Phone Link Camera"
         }
         if properties.contains(clientsProperty) {
-            let streaming = queue.sync { clients > 0 }
+            let streaming = queue.sync { requests.readers > 0 }
             result.setPropertyState(clientsState(streaming), forProperty: clientsProperty)
         }
         return result
@@ -84,8 +83,7 @@ final class CameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
     func startSource() {
         queue.async { [self] in
-            clients += 1
-            guard clients == 1 else { return }
+            guard requests.startReading() else { return }
 
             let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
             timer.schedule(deadline: .now(), repeating: 1.0 / Double(PhoneCameraShared.framesPerSecond), leeway: .milliseconds(2))
@@ -98,17 +96,21 @@ final class CameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
     func stopSource() {
         queue.async { [self] in
-            guard clients > 0 else { return }
-            clients -= 1
-            guard clients == 0 else { return }
+            guard requests.stopReading() else { return }
 
             timer?.cancel()
             timer = nil
+            latest = nil
             device.notifyPropertiesChanged([clientsProperty: clientsState(false)])
         }
     }
 
     private func sendFrame() {
+        guard requests.readers > 0 else { return }
+        if let (client, id) = requests.tick() {
+            consume(client, request: id)
+        }
+
         let frame = latest ?? black
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: PhoneCameraShared.framesPerSecond),
@@ -141,20 +143,24 @@ final class CameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
     func startSink(client: CMIOExtensionClient) {
         queue.async { [self] in
-            sinkClient = client
-            consume(client)
+            requests.sender = client
+            latest = nil
         }
     }
 
     func stopSink() {
-        queue.async { [self] in sinkClient = nil }
+        queue.async { [self] in
+            requests.sender = nil
+            latest = nil
+        }
     }
 
-    /// Takes the app's next frame, then asks for the one after while the sink runs.
-    private func consume(_ client: CMIOExtensionClient) {
+    /// An empty sink can reply immediately. Only the next source tick may ask for another frame.
+    private func consume(_ client: CMIOExtensionClient, request: UInt64) {
         sink.stream.consumeSampleBuffer(from: client) { [weak self] sample, sequence, _, _, error in
             guard let self else { return }
             self.queue.async {
+                guard self.requests.finish(request) else { return }
                 if let sample, let image = CMSampleBufferGetImageBuffer(sample) {
                     self.latest = image
                     let now = CMClockGetTime(CMClockGetHostTimeClock())
@@ -166,10 +172,6 @@ final class CameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
                 } else if let error {
                     log.debug("feed frame not taken: \(String(describing: error), privacy: .public)")
                 }
-
-                if self.sinkClient === client {
-                    self.consume(client)
-                }
             }
         }
     }
@@ -179,7 +181,7 @@ final class CameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         queue.sync {
             timer?.cancel()
             timer = nil
-            sinkClient = nil
+            requests.sender = nil
             latest = nil
         }
     }
@@ -280,6 +282,7 @@ final class CameraStreamSource: NSObject, CMIOExtensionStreamSource {
         case .source:
             device.stopSource()
         case .sink:
+            sinkClient = nil
             device.stopSink()
         @unknown default:
             break

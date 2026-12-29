@@ -6,9 +6,8 @@ import PhoneLinkEngine
 private let log = AppLog(category: "camera")
 
 /// The phone's camera on this Mac, through the app's camera extension: publishing a camera asks the
-/// extension for it and feeds it once it appears; still images and decoded video go to its feed; its
-/// clients starting and stopping are reported to `onClientsChanged`. The engine calls this on its own
-/// threads.
+/// extension for it. The app feeds still images and decoded video only while a client streams.
+/// Client starts and stops are reported to `onClientsChanged`. The engine calls this on its own threads.
 public final class PhoneCameraAdapter: PhoneCamera, @unchecked Sendable {
     /// Called with a camera's device id when its clients start (`true`) or stop streaming.
     public var onClientsChanged: (@Sendable (String, Bool) -> Void)?
@@ -93,16 +92,17 @@ public final class PhoneCameraAdapter: PhoneCamera, @unchecked Sendable {
 final class CameraOutput: @unchecked Sendable {
     let camera: PhoneCameraShared.Camera
     private let onClients: @Sendable (Bool) -> Void
+    private let lookup: @Sendable (String) -> (any PublishedCamera)?
     /// The feed, the still images and the animation run here.
     private let queue: DispatchQueue
     private let frames: CameraFrames
     private let decodeLock = NSLock()
     private let decoder = H264Decoder()
     // State below is used on `queue` only.
-    private var feed: SinkFeed?
-    private var current: CVPixelBuffer?
+    private var stopObserving: (() -> Void)?
+    private var feed: (any CameraFeed)?
+    private var placeholder: CameraPlaceholder?
     private var animation: DispatchSourceTimer?
-    private var clientsStreaming = false
     private var closed = false
     /// A frame was dropped for not converting (logged once per camera, since each frame repeats it).
     private var frameFailureLogged = false
@@ -111,75 +111,97 @@ final class CameraOutput: @unchecked Sendable {
     private static let appearAttempts = 100
     private static let appearInterval: DispatchTimeInterval = .milliseconds(100)
 
-    init(deviceID: String, name: String, onClients: @escaping @Sendable (Bool) -> Void) throws {
+    init(
+        deviceID: String, name: String,
+        lookup: @escaping @Sendable (String) -> (any PublishedCamera)? = CameraExtensionLink.camera,
+        onClients: @escaping @Sendable (Bool) -> Void
+    ) throws {
         camera = PhoneCameraShared.Camera(uid: PhoneCameraShared.deviceUID(for: deviceID), name: name)
+        self.lookup = lookup
         self.onClients = onClients
         queue = DispatchQueue(label: "\(PhoneLinkIdentity.bundleID).camera.\(deviceID)", qos: .userInteractive)
         frames = try CameraFrames()
     }
 
-    /// Opens the feed once the extension published the camera.
+    deinit {
+        stopObserving?()
+    }
+
+    /// Observe before reading the initial state so a client starting during registration is noticed.
     func connect() {
         queue.async { self.connect(attempt: 0) }
     }
 
     private func connect(attempt: Int) {
         guard !closed else { return }
-        guard let device = CameraExtensionLink.device(uid: camera.uid),
-              let stream = CameraExtensionLink.sinkStream(of: device)
-        else {
-            if attempt + 1 < Self.appearAttempts {
-                queue.asyncAfter(deadline: .now() + Self.appearInterval) { self.connect(attempt: attempt + 1) }
-            } else {
-                log.error("published camera not found in CoreMediaIO after 10 s; it shows nothing")
+        if let device = lookup(camera.uid) {
+            do {
+                stopObserving = try device.observeClients(on: queue) { [weak self] in
+                    self?.clientsChanged(device)
+                }
+                clientsChanged(device)
+                return
+            } catch {
+                if attempt + 1 == Self.appearAttempts {
+                    log.error("camera clients not observed: \(error: error)")
+                    return
+                }
             }
-            return
         }
 
-        do {
-            feed = try SinkFeed(device: device, stream: stream)
-        } catch {
-            log.error("camera feed not opened: \(error: error)")
-            return
+        if attempt + 1 < Self.appearAttempts {
+            queue.asyncAfter(deadline: .now() + Self.appearInterval) { [weak self] in self?.connect(attempt: attempt + 1) }
+        } else {
+            log.error("published camera not found in CoreMediaIO after 10 s; it shows nothing")
         }
-
-        log.info("camera feed opened")
-        if let current {
-            send(current)
-        }
-
-        _ = CameraExtensionLink.observeClients(device, queue: queue) { [weak self] in
-            self?.clientsChanged(device)
-        }
-        clientsChanged(device)
     }
 
-    private func clientsChanged(_ device: CMIODeviceID) {
+    private func clientsChanged(_ device: any PublishedCamera) {
         guard !closed else { return }
-        let streaming = CameraExtensionLink.clientsStreaming(device)
-        guard streaming != clientsStreaming else { return }
-        clientsStreaming = streaming
+        let streaming = device.clientsStreaming
+        guard streaming != (feed != nil) else { return }
+
+        if streaming {
+            do {
+                feed = try device.openFeed(on: queue)
+            } catch {
+                log.error("camera feed not opened: \(error: error)")
+                return
+            }
+            log.info("camera feed opened")
+            if let placeholder, placeholder != .black {
+                display(placeholder)
+            }
+        } else {
+            stopFeed()
+        }
         onClients(streaming)
     }
 
     func show(_ placeholder: CameraPlaceholder) {
         queue.async { [self] in
-            stopAnimation()
-            guard placeholder == .connecting else {
-                showStill(placeholder, frame: 0)
-                return
-            }
-
-            var step = 0
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now(), repeating: .milliseconds(200))
-            timer.setEventHandler { [weak self] in
-                self?.showStill(.connecting, frame: step)
-                step = (step + 1) % CameraPlaceholderArt.connectingFrames
-            }
-            timer.resume()
-            animation = timer
+            guard !closed else { return }
+            self.placeholder = placeholder
+            if feed != nil { display(placeholder) }
         }
+    }
+
+    private func display(_ placeholder: CameraPlaceholder) {
+        stopAnimation()
+        guard placeholder == .connecting else {
+            showStill(placeholder, frame: 0)
+            return
+        }
+
+        var step = 0
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(200))
+        timer.setEventHandler { [weak self] in
+            self?.showStill(.connecting, frame: step)
+            step = (step + 1) % CameraPlaceholderArt.connectingFrames
+        }
+        timer.resume()
+        animation = timer
     }
 
     private func showStill(_ placeholder: CameraPlaceholder, frame: Int) {
@@ -190,7 +212,6 @@ final class CameraOutput: @unchecked Sendable {
             return
         }
 
-        current = still
         send(still)
     }
 
@@ -198,15 +219,15 @@ final class CameraOutput: @unchecked Sendable {
     func video(_ unit: Data, show: Bool) -> Bool {
         guard let decoded = decodeLock.withLock({ decoder.decode(unit) }) else { return false }
         if show {
-            // Each decode makes a new buffer, which only `queue` uses from here on.
-            nonisolated(unsafe) let picture = decoded
-            queue.async { [self] in
+            // The decoder thread can wait. Do not accumulate decoded pictures behind a slow feed.
+            queue.sync {
+                guard feed != nil else { return }
                 stopAnimation()
-                guard let frame = frames.frame(from: picture) else {
+                placeholder = nil
+                guard let frame = frames.frame(from: decoded) else {
                     frameDropped()
                     return
                 }
-                current = frame
                 send(frame)
             }
         }
@@ -237,12 +258,18 @@ final class CameraOutput: @unchecked Sendable {
         animation = nil
     }
 
+    private func stopFeed() {
+        stopAnimation()
+        feed?.stop()
+        feed = nil
+    }
+
     func close() {
         queue.sync {
             closed = true
-            stopAnimation()
-            feed?.stop()
-            feed = nil
+            stopObserving?()
+            stopObserving = nil
+            stopFeed()
         }
         resetDecoder()
     }

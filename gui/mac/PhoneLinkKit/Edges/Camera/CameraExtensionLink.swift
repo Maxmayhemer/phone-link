@@ -82,57 +82,131 @@ enum CameraExtensionLink {
         }
     }
 
-    /// The camera's clients are streaming.
-    static func clientsStreaming(_ device: CMIODeviceID) -> Bool {
-        string(of: device, PhoneCameraShared.clientsSelector) == "1"
+    static func camera(uid: String) -> (any PublishedCamera)? {
+        guard let device = device(uid: uid), let stream = sinkStream(of: device) else { return nil }
+        return ExtensionCamera(device: device, stream: stream)
     }
 
-    /// Calls `handler` on `queue` whenever the camera's clients property changes.
-    static func observeClients(_ device: CMIODeviceID, queue: DispatchQueue, handler: @escaping () -> Void) -> Bool {
-        var address = address(PhoneCameraShared.clientsSelector)
-        let status = CMIOObjectAddPropertyListenerBlock(device, &address, queue) { _, _ in handler() }
-        if status != noErr {
-            log.error("camera clients not observed: status \(status); the engine is not told when apps use the camera")
+    /// CoreMediaIO retains the queue and the block until that exact block is removed. Calling the
+    /// imported functions directly bridges the Swift closure to a new block on each call.
+    static func observe(
+        _ object: CMIOObjectID, selector: CMIOObjectPropertySelector, on queue: DispatchQueue,
+        handler: @escaping () -> Void
+    ) throws -> () -> Void {
+        typealias Listener = @convention(block) (UInt32, UnsafePointer<CMIOObjectPropertyAddress>?) -> Void
+        typealias Register = @convention(c) (CMIOObjectID, UnsafePointer<CMIOObjectPropertyAddress>?, DispatchQueue?, Listener?) -> OSStatus
+        let add: Register = CMIOObjectAddPropertyListenerBlock
+        let remove: Register = CMIOObjectRemovePropertyListenerBlock
+        let listener: Listener = { _, _ in handler() }
+
+        var property = address(selector)
+        let status = add(object, &property, queue, listener)
+        guard status == noErr else { throw CameraLinkError.status("observing camera clients", status) }
+
+        return {
+            var property = address(selector)
+            let status = remove(object, &property, queue, listener)
+            if status != noErr {
+                log.error("camera listener not removed: status \(status)")
+            }
         }
-        return status == noErr
     }
 }
 
-/// The app's feed into a camera's sink stream. Frames the extension has not taken yet are replaced by
-/// newer ones.
-final class SinkFeed: @unchecked Sendable {
-    private let device: CMIODeviceID
-    private let stream: CMIOStreamID
-    private let queue: CMSimpleQueue
+/// A camera can be listed and observed without opening its feed.
+protocol PublishedCamera: Sendable {
+    var clientsStreaming: Bool { get }
+    func observeClients(on queue: DispatchQueue, handler: @escaping () -> Void) throws -> () -> Void
+    func openFeed(on queue: DispatchQueue) throws -> any CameraFeed
+}
 
-    init(device: CMIODeviceID, stream: CMIOStreamID) throws {
-        var queue: Unmanaged<CMSimpleQueue>?
-        let status = CMIOStreamCopyBufferQueue(stream, { _, _, _ in }, nil, &queue)
-        guard status == noErr, let queue else { throw CameraLinkError.status("opening the feed", status) }
+protocol CameraFeed {
+    func enqueue(_ sample: CMSampleBuffer)
+    func stop()
+}
 
-        self.device = device
-        self.stream = stream
-        self.queue = queue.takeRetainedValue()
+private struct ExtensionCamera: PublishedCamera {
+    let device: CMIODeviceID
+    let stream: CMIOStreamID
+
+    var clientsStreaming: Bool {
+        CameraExtensionLink.string(of: device, PhoneCameraShared.clientsSelector) == "1"
+    }
+
+    func observeClients(on queue: DispatchQueue, handler: @escaping () -> Void) throws -> () -> Void {
+        try CameraExtensionLink.observe(device, selector: PhoneCameraShared.clientsSelector, on: queue, handler: handler)
+    }
+
+    func openFeed(on outputQueue: DispatchQueue) throws -> any CameraFeed {
+        var copied: Unmanaged<CMSimpleQueue>?
+        let status = CMIOStreamCopyBufferQueue(stream, { _, _, _ in }, nil, &copied)
+        guard status == noErr, let copied else { throw CameraLinkError.status("opening the feed", status) }
+        let queue = copied.takeRetainedValue()
 
         let started = CMIODeviceStartStream(device, stream)
         guard started == noErr else { throw CameraLinkError.status("starting the feed", started) }
+        return SinkFeed(queue: queue, outputQueue: outputQueue) { CMIODeviceStopStream(device, stream) }
+    }
+}
+
+/// The app's feed into a camera's sink stream. Only CoreMediaIO dequeues while the stream runs.
+final class SinkFeed: CameraFeed, @unchecked Sendable {
+    private let queue: CMSimpleQueue
+    private let outputQueue: DispatchQueue
+    private var stopStream: (() -> OSStatus)?
+    private var pending: CMSampleBuffer?
+
+    init(queue: CMSimpleQueue, outputQueue: DispatchQueue, stopStream: @escaping () -> OSStatus) {
+        self.queue = queue
+        self.outputQueue = outputQueue
+        self.stopStream = stopStream
+    }
+
+    deinit {
+        stop()
     }
 
     func enqueue(_ sample: CMSampleBuffer) {
-        while CMSimpleQueueGetCount(queue) >= CMSimpleQueueGetCapacity(queue),
-              let old = CMSimpleQueueDequeue(queue)
-        {
-            Unmanaged<CMSampleBuffer>.fromOpaque(old).release()
+        guard stopStream != nil else { return }
+        let retryScheduled = pending != nil
+        pending = sample
+        if !retryScheduled {
+            flush()
+        }
+    }
+
+    /// Keep only the newest waiting frame. A still image may be sent just once, so retry it even
+    /// if no other frame arrives.
+    private func flush() {
+        guard let pending else { return }
+        if CMSimpleQueueGetCount(queue) >= CMSimpleQueueGetCapacity(queue) {
+            let interval = 1.0 / Double(PhoneCameraShared.framesPerSecond)
+            outputQueue.asyncAfter(deadline: .now() + interval) { [weak self] in self?.flush() }
+            return
         }
 
-        let element = Unmanaged.passRetained(sample).toOpaque()
-        if CMSimpleQueueEnqueue(queue, element: element) != noErr {
+        let element = Unmanaged.passRetained(pending).toOpaque()
+        let status = CMSimpleQueueEnqueue(queue, element: element)
+        self.pending = nil
+        if status != noErr {
             Unmanaged<CMSampleBuffer>.fromOpaque(element).release()
+            log.error("camera frame not queued: status \(status)")
         }
     }
 
     func stop() {
-        CMIODeviceStopStream(device, stream)
+        guard let stopStream else { return }
+        self.stopStream = nil
+        pending = nil
+        let status = stopStream()
+        guard status == noErr else {
+            log.error("camera feed not stopped: status \(status)")
+            return
+        }
+
+        while let remaining = CMSimpleQueueDequeue(queue) {
+            Unmanaged<CMSampleBuffer>.fromOpaque(remaining).release()
+        }
     }
 }
 
